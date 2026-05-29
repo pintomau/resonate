@@ -16,36 +16,88 @@ name = "differential"
 path = "diff/differential.rs"
 
 [features]
+default = ["server"]
+server = [
+    "dep:axum",
+    "dep:tower-http",
+    "dep:sqlx",
+    "dep:reqwest",
+    "dep:google-cloud-auth",
+    "dep:google-cloud-pubsub",
+    "dep:clap",
+    "dep:figment",
+    "dep:prometheus",
+    "dep:lazy_static",
+    "dep:cron",
+    "dep:jsonwebtoken",
+    "dep:async-stream",
+    "dep:futures",
+    "dep:tracing-appender",
+    "dep:tracing-subscriber",
+]
+android = []
 concurrency-stress = []
+# Enables the in-tree component-model runtime under `src/cm/`. Required for
+# durable component-model workflows via `wasm-cm://*` addresses.
+cm = [
+    "dep:wasmtime-wasi",
+    "dep:dashmap",
+    "dep:thiserror",
+    "dep:futures",
+]
+# Test-only: enables `src/cm/test_simulator.rs` (engine-loop simulator) for CM
+# integration tests. Requires `cm`.
+test-simulator = ["cm"]
 
 [dependencies]
-jsonwebtoken = "9"
+# --- Core dependencies (always compiled) ---
 tokio = { version = "1", features = ["full"] }
-axum = { version = "0.7", features = ["json"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
-sqlx = { version = "0.8", features = ["postgres", "mysql", "runtime-tokio-rustls", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-clap = { version = "4", features = ["derive", "env"] }
-figment = { version = "0.10", features = ["toml", "env"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-reqwest = { version = "0.12", features = ["json"] }
-cron = "0.12"
 chrono = "0.4"
-futures = "0.3"
-async-stream = "0.3"
-prometheus = "0.13"
-lazy_static = "1"
-fastrand = "2"
-tracing-appender = "0.2"
+base64 = "0.22"
 async-trait = "0.1"
 validator = { version = "0.18", features = ["derive"] }
 url = "2"
-base64 = "0.22"
-google-cloud-auth = { version = "1.9.0", features = ["idtoken"] }
-google-cloud-pubsub = "0.33.1"
-tower-http = { version = "0.6", features = ["trace", "catch-panic", "cors"] }
-wasmtime = { version = "26", features = ["async"] }
+wasmtime = { git = "https://github.com/bytecodealliance/wasmtime", rev = "fd79477803", features = [
+    "component-model",
+    "component-model-async",
+    "async",
+    "cranelift",
+] }
+wasmtime-wasi = { git = "https://github.com/bytecodealliance/wasmtime", rev = "fd79477803", optional = true }
+dashmap = { version = "6", optional = true }
+thiserror = { version = "1", optional = true }
 lru = "0.12"
 anyhow = "1"
+fastrand = "2"
+
+# --- Server-only dependencies (gated behind "server" feature) ---
+jsonwebtoken = { version = "9", optional = true }
+axum = { version = "0.7", features = ["json"], optional = true }
+sqlx = { version = "0.8", features = ["postgres", "mysql", "runtime-tokio-rustls", "macros"], optional = true }
+clap = { version = "4", features = ["derive", "env"], optional = true }
+figment = { version = "0.10", features = ["toml", "env"], optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+reqwest = { version = "0.12", features = ["json"], optional = true }
+cron = { version = "0.12", optional = true }
+futures = { version = "0.3", optional = true }
+async-stream = { version = "0.3", optional = true }
+prometheus = { version = "0.13", optional = true }
+lazy_static = { version = "1", optional = true }
+tracing-appender = { version = "0.2", optional = true }
+google-cloud-auth = { version = "1.9.0", features = ["idtoken"], optional = true }
+google-cloud-pubsub = { version = "0.33.1", optional = true }
+tower-http = { version = "0.6", features = ["trace", "catch-panic", "cors"], optional = true }
+
+# --- Test-only dependencies for the in-tree CM integration tests ---
+[dev-dependencies]
+tempfile = "3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wat = "1"
+# Self-reference that enables cm + test-simulator only when building tests.
+# Mirrors the dev-dep self-reference pattern that resonate-cm-runtime used
+# (Cargo allows this; the features are merged at unification time).
+resonate = { path = ".", features = ["cm", "test-simulator"] }

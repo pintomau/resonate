@@ -1,6 +1,9 @@
 mod auth;
 mod cli;
+#[cfg(feature = "cm")]
+mod cm;
 mod config;
+mod core;
 mod metrics;
 mod persistence;
 mod processing;
@@ -25,7 +28,9 @@ use config::Config;
 use persistence::{persistence_mysql::MysqlStorage, persistence_sqlite::SqliteStorage, Storage};
 use server::Server;
 use transport::transport_http_poll::PollRegistry;
-use transport::{BashTransport, GcpsTransport, HttpTransport, PollTransport, WasmTransport};
+use transport::{
+    BashTransport, CmTransport, GcpsTransport, HttpTransport, PollTransport, WasmTransport,
+};
 use types::ResponseEnvelope;
 
 #[derive(Parser)]
@@ -321,8 +326,63 @@ async fn run_server(config: Config) -> Result<(), String> {
     } else {
         None
     };
+    // CM (component-model-async) transport — gated behind --features cm.
+    #[cfg(feature = "cm")]
+    let cm_runtime: Option<Arc<crate::cm::Runtime>> = if state.config.transports.wasm_cm.enabled {
+        let cm_cfg = &state.config.transports.wasm_cm;
+        tracing::info!(
+            kv_db_path = %cm_cfg.kv_db_path,
+            managed_module_dir = %cm_cfg.managed_module_dir,
+            "CM transport enabled (wasm-cm://)"
+        );
+        let rt_config = crate::cm::RuntimeConfig {
+            kv_db_path: cm_cfg.kv_db_path.clone(),
+            lease_timeout_ms: state.config.tasks.lease_timeout as u64,
+            managed_module_dir: Some(std::path::PathBuf::from(&cm_cfg.managed_module_dir)),
+            ..Default::default()
+        };
+        let runtime = Arc::new(
+            crate::cm::Runtime::new_with_storage(rt_config, Arc::clone(&state.storage))
+                .map_err(|e| format!("Failed to initialize CM runtime: {e}"))?,
+        );
+        // Rehydrate first so already-managed modules are picked up from the
+        // manifest; then scan the dir for fresh .wasm files (operator-dropped
+        // since last shutdown).
+        runtime
+            .rehydrate()
+            .await
+            .map_err(|e| format!("CM rehydrate failed: {e}"))?;
+        cm_scan_and_install(&runtime, &cm_cfg.managed_module_dir).await;
+        Some(runtime)
+    } else {
+        None
+    };
+
+    let cm_transport: Option<Arc<dyn CmTransport>> = {
+        #[cfg(feature = "cm")]
+        {
+            cm_runtime.as_ref().map(|rt| {
+                let dispatcher: Arc<dyn transport::cm::CmDispatcher> =
+                    Arc::clone(rt) as Arc<dyn transport::cm::CmDispatcher>;
+                let t: Arc<dyn CmTransport> = Arc::new(
+                    transport::transport_cm_wasm::WasmCmTransport::new(dispatcher),
+                );
+                t
+            })
+        }
+        #[cfg(not(feature = "cm"))]
+        {
+            None
+        }
+    };
+
     let dispatcher = Arc::new(transport::TransportDispatcher::new(
-        http_push, http_poll, gcps, bash, wasm,
+        http_push,
+        http_poll,
+        gcps,
+        bash,
+        wasm,
+        cm_transport,
     ));
 
     // Spawn background loops
@@ -452,8 +512,88 @@ async fn run_server(config: Config) -> Result<(), String> {
         tracing::warn!("Background tasks did not finish within shutdown timeout, forcing exit");
     }
 
+    // CM runtime teardown — let the Runtime drop. `Runtime::shutdown()` is
+    // an *unload* operation (iterates modules and calls `unload_module` on
+    // each, which removes manifest entries AND deletes managed wasm files
+    // — see `cm::module::install::unload_module`). That semantics fits an
+    // embedded/Android use case but NOT a server SIGTERM, where we want to
+    // preserve the manifest + wasm files for the next boot to rehydrate.
+    //
+    // `Drop` is documented as crash-equivalent in `cm::Runtime`'s rustdoc:
+    // the next `Runtime::new` + `rehydrate()` recovers from the on-disk
+    // `__manifest__` + `__lifecycle__` records. The only state we lose is
+    // in-flight signals that hadn't reached the engine, which is acceptable
+    // server-stop semantics (they get redelivered or timed out on the next
+    // boot via the lease/retry path).
+    #[cfg(feature = "cm")]
+    if cm_runtime.is_some() {
+        tracing::info!("Dropping CM runtime (state preserved for rehydrate on next boot)");
+    }
+    #[cfg(feature = "cm")]
+    drop(cm_runtime);
+
     tracing::info!("Resonate Server stopped");
     Ok(())
+}
+
+/// Boot scan for the CM transport's `managed_module_dir`. Reads the directory,
+/// derives `module_id` from each `*.wasm` file stem, and calls
+/// `install_module_from_bytes` for any module not already in the runtime's
+/// registry (rehydrate has already loaded the manifest, so this only picks up
+/// fresh files dropped since last shutdown).
+///
+/// All failures are logged and skipped — a single bad module shouldn't crash
+/// the whole server. Operators can inspect `tracing` output to diagnose.
+#[cfg(feature = "cm")]
+async fn cm_scan_and_install(rt: &Arc<crate::cm::Runtime>, dir: &str) {
+    let mut read_dir = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!(dir = %dir, "CM managed_module_dir does not exist yet, skipping scan");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(dir = %dir, error = %e, "CM scan_and_install: read_dir failed");
+            return;
+        }
+    };
+
+    loop {
+        match read_dir.next_entry().await {
+            Ok(Some(entry)) => {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("wasm") {
+                    continue;
+                }
+                let Some(module_id) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if rt.modules.contains_key(module_id) {
+                    continue;
+                }
+                let bytes = match tokio::fs::read(&path).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(path = %path.display(), error = %e, "CM scan: failed to read wasm");
+                        continue;
+                    }
+                };
+                match rt.install_module_from_bytes(module_id, bytes, None).await {
+                    Ok(()) => {
+                        tracing::info!(module_id = %module_id, path = %path.display(), "CM scan: installed module");
+                    }
+                    Err(e) => {
+                        tracing::warn!(module_id = %module_id, error = %e, "CM scan: install failed");
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "CM scan: read_dir iteration failed");
+                break;
+            }
+        }
+    }
 }
 
 fn build_cors_layer(allow_origins: &[String]) -> Option<tower_http::cors::CorsLayer> {

@@ -39,6 +39,7 @@ pub fn resolve_time(debug_time: Option<i64>) -> i64 {
 /// The `cron` crate expects 6–7 fields (sec min hour dom month dow [year]).
 /// Standard 5-field expressions (min hour dom month dow) are promoted by
 /// prepending a `0` seconds field. 6- and 7-field expressions are used as-is.
+#[cfg(feature = "server")]
 fn normalize_cron(cron_expr: &str) -> String {
     if cron_expr.split_whitespace().count() == 5 {
         format!("0 {}", cron_expr.trim())
@@ -51,6 +52,7 @@ fn normalize_cron(cron_expr: &str) -> String {
 ///
 /// Accepts standard 5-field expressions (`min hour dom month dow`) or
 /// 6–7-field expressions (`sec min hour dom month dow [year]`).
+#[cfg(feature = "server")]
 pub fn is_valid_cron(cron_expr: &str) -> bool {
     use cron::Schedule;
     use std::str::FromStr;
@@ -59,6 +61,7 @@ pub fn is_valid_cron(cron_expr: &str) -> bool {
 }
 
 /// Compute next cron occurrence after a given time (in ms).
+#[cfg(feature = "server")]
 pub fn compute_next_cron(cron_expr: &str, after_ms: i64) -> i64 {
     use chrono::Datelike;
     use chrono::Timelike;

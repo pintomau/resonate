@@ -1,0 +1,3 @@
+# Standalone WASM-guest workspace — don't commit build artifacts.
+target/
+Cargo.lock

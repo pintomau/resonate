@@ -1,4 +1,6 @@
+#[cfg(feature = "server")]
 pub mod persistence_mysql;
+#[cfg(feature = "server")]
 pub mod persistence_postgres;
 pub mod persistence_sqlite;
 
@@ -37,6 +39,7 @@ impl From<rusqlite::Error> for StorageError {
     }
 }
 
+#[cfg(feature = "server")]
 impl From<sqlx::Error> for StorageError {
     fn from(e: sqlx::Error) -> Self {
         // Detect serialization failures (40001) and deadlocks (40P01) from within queries.
@@ -353,7 +356,9 @@ pub trait Db {
 /// Enum-based storage to avoid trait object limitations with generic methods
 pub enum Storage {
     Sqlite(persistence_sqlite::SqliteStorage),
+    #[cfg(feature = "server")]
     Postgres(persistence_postgres::PostgresStorage),
+    #[cfg(feature = "server")]
     Mysql(persistence_mysql::MysqlStorage),
 }
 
@@ -365,7 +370,9 @@ impl Storage {
     {
         match self {
             Storage::Sqlite(s) => s.transact(f).await,
+            #[cfg(feature = "server")]
             Storage::Postgres(p) => p.transact(f, false).await,
+            #[cfg(feature = "server")]
             Storage::Mysql(m) => m.transact(f).await,
         }
     }
@@ -377,7 +384,9 @@ impl Storage {
     {
         match self {
             Storage::Sqlite(s) => s.query(f).await,
+            #[cfg(feature = "server")]
             Storage::Postgres(p) => p.query(f).await,
+            #[cfg(feature = "server")]
             Storage::Mysql(m) => m.query(f).await,
         }
     }

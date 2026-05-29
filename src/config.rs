@@ -1,3 +1,4 @@
+#[cfg(feature = "server")]
 use figment::{
     providers::{Env, Format, Serialized, Toml},
     Figment,
@@ -329,6 +330,10 @@ pub struct TransportsConfig {
     /// WASM execution transport configuration
     #[serde(default)]
     pub wasm_exec: WasmExecConfig,
+
+    /// Component-model-async WASM transport configuration
+    #[serde(default)]
+    pub wasm_cm: WasmCmConfig,
 }
 
 /// Bash execution transport configuration.
@@ -395,6 +400,49 @@ impl Default for WasmExecConfig {
             enabled: false,
             root_dir: None,
             module_cache_size: default_wasm_module_cache_size(),
+        }
+    }
+}
+
+/// Component-model-async WASM transport configuration.
+///
+/// When `enabled` and the binary is built with `--features cm`, the
+/// `wasm-cm://{module_id}` address scheme is active. Modules are auto-installed
+/// at startup from `managed_module_dir` and rehydrated from their persisted
+/// `__manifest__` + `__lifecycle__` records in the KV database.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WasmCmConfig {
+    /// Enable the wasm-cm:// address scheme [default: false].
+    /// Requires `--features cm` at build time.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Path to the per-module KV SQLite database (`__lifecycle__` bytes,
+    /// `__manifest__` index, user state). Defaults to `:memory:`.
+    #[serde(default = "default_cm_kv_db_path")]
+    pub kv_db_path: String,
+
+    /// Directory scanned at startup for `.wasm` files to auto-install, and
+    /// where module bytes are persisted for crash recovery. Defaults to
+    /// `resonate-cm-modules`.
+    #[serde(default = "default_cm_managed_module_dir")]
+    pub managed_module_dir: String,
+}
+
+fn default_cm_kv_db_path() -> String {
+    ":memory:".to_string()
+}
+
+fn default_cm_managed_module_dir() -> String {
+    "resonate-cm-modules".to_string()
+}
+
+impl Default for WasmCmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            kv_db_path: default_cm_kv_db_path(),
+            managed_module_dir: default_cm_managed_module_dir(),
         }
     }
 }
@@ -609,6 +657,7 @@ impl Config {
     ///   RESONATE_SERVER__PORT=3000
     ///   RESONATE_STORAGE__TYPE=postgres
     ///   RESONATE_STORAGE__POSTGRES__URL=postgres://...
+    #[cfg(feature = "server")]
     pub fn load() -> Result<Self, String> {
         let mut figment = Figment::new()
             .merge(Serialized::defaults(Config::default()))

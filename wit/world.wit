@@ -1,0 +1,104 @@
+package resonate:cm;
+
+interface ctx {
+    /// Durable workflow context. Verbs and semantics mirror resonate-sdk-rs's
+    /// Context; literal Rust signatures differ at the WIT/Rust type-system
+    /// boundary (e.g. `sleep` takes `u64 ms` here, `Duration` in the cloud SDK).
+    /// Every method is a fenced/journalled durable step. Promise IDs are
+    /// positional {parent_id}.{seq}, matching TS/RS SDK `seqid()`.
+    resource workflow {
+        run:      async func(name: string, input: list<u8>)
+                        -> result<list<u8>, string>;
+        rpc:      async func(name: string, input: list<u8>, target: option<string>)
+                        -> result<list<u8>, string>;
+        detached: func(name: string, input: list<u8>) -> string;     // returns promise-id
+        sleep:    async func(ms: u64) -> result<_, string>;
+        promise:  async func(key: string, timeout-ms: u64)
+                        -> result<list<u8>, string>;
+        /// Fenced exactly-once emit. Positional {task_id}.{seq} ID; on replay,
+        /// a settled fence short-circuits; unsettled fence publishes + settles.
+        publish:  async func(topic: string, payload: list<u8>) -> result<_, string>;
+    }
+
+    /// Ephemeral side-effecting context for the reactor loop.
+    /// No fences, no replay. Can spawn durable workflows via `detached` but
+    /// cannot enter durable mode itself.
+    resource reactor {
+        detached: func(name: string, input: list<u8>) -> string;
+        publish:  func(topic: string, payload: list<u8>);
+    }
+}
+
+interface kv {
+    /// Per-module key-value store. Keys prefixed `__` are runtime-reserved.
+    /// `put` is best-effort write-through.
+    get:    func(key: string) -> option<list<u8>>;
+    put:    func(key: string, value: list<u8>);
+    delete: func(key: string);
+}
+
+interface types {
+    record signal {
+        topic:   string,
+        payload: list<u8>,
+    }
+}
+
+interface meta {
+    /// Workflow names exposed via `guest::invoke-workflow`. Order is not
+    /// significant; the runtime uses this for validation and discoverability.
+    workflows: func() -> list<string>;
+
+    /// Signal topics this module subscribes to. The runtime subscribes to
+    /// each topic on the bus; matching signals arrive multiplexed via
+    /// `guest::invoke-reactor`'s stream argument.
+    topics: func() -> list<string>;
+}
+
+interface state {
+    /// Host-initiated read of live, in-memory module state. NOT durable,
+    /// NOT journalled, no fences. Returns none if the module holds no value
+    /// for `key`. Implementations must read in-memory state only — no host
+    /// imports (e.g. kv::get) — so the body has no import await. Reserved
+    /// keys (prefix `__`) are runtime-internal.
+    read-state: async func(key: string) -> option<list<u8>>;
+}
+
+interface lifecycle {
+    /// Called once after install_module. Receives the bytes from the previous
+    /// orderly suspend, or none on first install.
+    resume:  async func(prior-state: option<list<u8>>);
+
+    /// Called once during orderly unload. Returned bytes are persisted to
+    /// kv["__lifecycle__"] and passed to the next `resume`.
+    suspend: async func() -> list<u8>;
+}
+
+interface guest {
+    use types.{signal};
+    use ctx.{workflow, reactor};
+
+    /// One call per Resonate task dispatch addressed to
+    /// `wasm-cm://{module_id}`. Durable. `name` matches an entry
+    /// from `meta::workflows()`.
+    invoke-workflow: async func(name: string, c: borrow<workflow>,
+                                input: list<u8>)
+                              -> result<list<u8>, string>;
+
+    /// Called once at module load, after `lifecycle::resume`. Runs for the
+    /// lifetime of the module. Signals from every topic listed in
+    /// `meta::topics()` arrive multiplexed in `signals`; the guest dispatches
+    /// internally by `signal.topic`. NOT durable; reactor state is not
+    /// crash-survivable.
+    invoke-reactor: async func(c: borrow<reactor>, signals: stream<signal>);
+}
+
+world cm {
+    import ctx;
+    import kv;
+    import types;
+    export meta;
+    export lifecycle;
+    export guest;
+    export state;
+}

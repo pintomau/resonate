@@ -7,10 +7,10 @@ use lru::LruCache;
 use tokio::sync::Mutex;
 use wasmtime::{Caller, Engine, Extern, Linker, Memory, Module, Store, TypedFunc};
 
+use crate::core::Server;
 use crate::persistence::{
     Storage, TaskAcquireParams, TaskFenceCreateParams, TaskFenceSettleParams, TaskFulfillParams,
 };
-use crate::server::Server;
 use crate::types::PromiseState;
 use crate::util::system_time_ms;
 
@@ -29,8 +29,7 @@ impl WasmExecTransport {
         root_dir: impl Into<PathBuf>,
         module_cache_size: usize,
     ) -> anyhow::Result<Self> {
-        let mut cfg = wasmtime::Config::new();
-        cfg.async_support(true);
+        let cfg = wasmtime::Config::new();
         let engine = Engine::new(&cfg)?;
         let cache_size = NonZeroUsize::new(module_cache_size.max(1)).unwrap();
         let module_cache = Arc::new(Mutex::new(LruCache::new(cache_size)));
@@ -43,10 +42,7 @@ impl WasmExecTransport {
     }
 
     pub async fn send(&self, address: &str, payload: &serde_json::Value) {
-        let task_id = match payload
-            .pointer("/data/task/id")
-            .and_then(|v| v.as_str())
-        {
+        let task_id = match payload.pointer("/data/task/id").and_then(|v| v.as_str()) {
             Some(id) => id.to_string(),
             None => {
                 tracing::warn!(address, "wasm-exec: missing task.id in execute payload");
@@ -108,7 +104,7 @@ async fn load_module(
         .with_context(|| format!("read wasm module: {}", path.display()))?;
 
     let module = Module::new(engine, &bytes)
-        .with_context(|| format!("compile wasm module: {}", path.display()))?;
+        .map_err(|e| anyhow!("compile wasm module {}: {e}", path.display()))?;
     let module = Arc::new(module);
 
     {
@@ -166,7 +162,13 @@ async fn run_task(
     let promise = match acquire_result.promise {
         Some(p) => p,
         None => {
-            reject_promise(&server.storage, &task_id, acquired_version, "no promise returned after acquire").await;
+            reject_promise(
+                &server.storage,
+                &task_id,
+                acquired_version,
+                "no promise returned after acquire",
+            )
+            .await;
             return Ok(());
         }
     };
@@ -176,19 +178,37 @@ async fn run_task(
     let param_data = match promise.param.data.as_deref() {
         Some(d) if !d.is_empty() => d.to_string(),
         _ => {
-            reject_promise(&server.storage, &task_id, acquired_version, "param.data is missing").await;
+            reject_promise(
+                &server.storage,
+                &task_id,
+                acquired_version,
+                "param.data is missing",
+            )
+            .await;
             return Ok(());
         }
     };
     let (func_name, args) = match decode_param_data(&param_data) {
         Ok(v) => v,
         Err(e) => {
-            reject_promise(&server.storage, &task_id, acquired_version, &format!("invalid param.data: {e}")).await;
+            reject_promise(
+                &server.storage,
+                &task_id,
+                acquired_version,
+                &format!("invalid param.data: {e}"),
+            )
+            .await;
             return Ok(());
         }
     };
     if func_name.is_empty() {
-        reject_promise(&server.storage, &task_id, acquired_version, "func name is empty in param.data").await;
+        reject_promise(
+            &server.storage,
+            &task_id,
+            acquired_version,
+            "func name is empty in param.data",
+        )
+        .await;
         return Ok(());
     }
 
@@ -197,7 +217,13 @@ async fn run_task(
         Ok(m) => m,
         Err(e) => {
             if is_not_found_error(&e) {
-                reject_promise(&server.storage, &task_id, acquired_version, &format!("module not found: {e}")).await;
+                reject_promise(
+                    &server.storage,
+                    &task_id,
+                    acquired_version,
+                    &format!("module not found: {e}"),
+                )
+                .await;
             } else {
                 tracing::warn!(task_id, error = %e, "wasm-exec: transient module load error, releasing");
                 release_task(&server.storage, &task_id, acquired_version, lease_timeout).await;
@@ -222,14 +248,26 @@ async fn run_task(
     let linker = match build_linker(&engine) {
         Ok(l) => l,
         Err(e) => {
-            reject_promise(&server.storage, &task_id, acquired_version, &format!("linker error: {e}")).await;
+            reject_promise(
+                &server.storage,
+                &task_id,
+                acquired_version,
+                &format!("linker error: {e}"),
+            )
+            .await;
             return Ok(());
         }
     };
     let instance: wasmtime::Instance = match linker.instantiate_async(&mut store, &module).await {
         Ok(i) => i,
         Err(e) => {
-            reject_promise(&server.storage, &task_id, acquired_version, &format!("module instantiation failed: {e}")).await;
+            reject_promise(
+                &server.storage,
+                &task_id,
+                acquired_version,
+                &format!("module instantiation failed: {e}"),
+            )
+            .await;
             return Ok(());
         }
     };
@@ -238,28 +276,52 @@ async fn run_task(
     let name_ptr = match write_as_string(&mut store, &instance, &func_name).await {
         Ok(p) => p,
         Err(e) => {
-            reject_promise(&server.storage, &task_id, acquired_version, &format!("failed to write func name: {e}")).await;
+            reject_promise(
+                &server.storage,
+                &task_id,
+                acquired_version,
+                &format!("failed to write func name: {e}"),
+            )
+            .await;
             return Ok(());
         }
     };
     let root_id_ptr = match write_as_string(&mut store, &instance, &task_id).await {
         Ok(p) => p,
         Err(e) => {
-            reject_promise(&server.storage, &task_id, acquired_version, &format!("failed to write root id: {e}")).await;
+            reject_promise(
+                &server.storage,
+                &task_id,
+                acquired_version,
+                &format!("failed to write root id: {e}"),
+            )
+            .await;
             return Ok(());
         }
     };
     let args_ptr = match write_as_string(&mut store, &instance, &args).await {
         Ok(p) => p,
         Err(e) => {
-            reject_promise(&server.storage, &task_id, acquired_version, &format!("failed to write args: {e}")).await;
+            reject_promise(
+                &server.storage,
+                &task_id,
+                acquired_version,
+                &format!("failed to write args: {e}"),
+            )
+            .await;
             return Ok(());
         }
     };
     let execute_fn = match instance.get_typed_func::<(i32, i32, i32), i32>(&mut store, "execute") {
         Ok(f) => f,
         Err(e) => {
-            reject_promise(&server.storage, &task_id, acquired_version, &format!("execute export not found: {e}")).await;
+            reject_promise(
+                &server.storage,
+                &task_id,
+                acquired_version,
+                &format!("execute export not found: {e}"),
+            )
+            .await;
             return Ok(());
         }
     };
@@ -296,20 +358,38 @@ async fn run_task(
     match call_result {
         Ok(result_ptr) => {
             if result_ptr == 0 {
-                reject_promise(&server.storage, &task_id, acquired_version, "execute returned null pointer").await;
+                reject_promise(
+                    &server.storage,
+                    &task_id,
+                    acquired_version,
+                    "execute returned null pointer",
+                )
+                .await;
                 return Ok(());
             }
             let memory = match instance.get_memory(&mut store, "memory") {
                 Some(m) => m,
                 None => {
-                    reject_promise(&server.storage, &task_id, acquired_version, "no memory export after execute").await;
+                    reject_promise(
+                        &server.storage,
+                        &task_id,
+                        acquired_version,
+                        "no memory export after execute",
+                    )
+                    .await;
                     return Ok(());
                 }
             };
             let result_value = match read_as_string(&store, memory, result_ptr) {
                 Ok(s) => s,
                 Err(e) => {
-                    reject_promise(&server.storage, &task_id, acquired_version, &format!("failed to read result pointer: {e}")).await;
+                    reject_promise(
+                        &server.storage,
+                        &task_id,
+                        acquired_version,
+                        &format!("failed to read result pointer: {e}"),
+                    )
+                    .await;
                     return Ok(());
                 }
             };
@@ -332,32 +412,43 @@ async fn run_task(
                 })
                 .await;
         }
-        Err(_trap) => {
-            match store.data_mut().outcome.take() {
-                Some(ExecOutcome::Suspend(child_id)) => {
-                    tracing::debug!(task_id, child_id, "wasm-exec: suspending");
-                    let _ = server
-                        .storage
-                        .transact({
-                            let task_id = task_id.clone();
-                            move |db| db.task_suspend(&task_id, acquired_version, &[&child_id])
-                        })
-                        .await;
-                }
-                Some(ExecOutcome::Permanent(msg)) => {
-                    tracing::warn!(task_id, msg, "wasm-exec: permanent error, rejecting promise");
-                    reject_promise(&server.storage, &task_id, acquired_version, &msg).await;
-                }
-                Some(ExecOutcome::Transient(msg)) => {
-                    tracing::warn!(task_id, msg, "wasm-exec: transient error, releasing task");
-                    release_task(&server.storage, &task_id, acquired_version, lease_timeout).await;
-                }
-                None => {
-                    tracing::error!(task_id, "wasm-exec: trap with no recorded outcome, rejecting promise");
-                    reject_promise(&server.storage, &task_id, acquired_version, "wasm trap: no cause recorded").await;
-                }
+        Err(_trap) => match store.data_mut().outcome.take() {
+            Some(ExecOutcome::Suspend(child_id)) => {
+                tracing::debug!(task_id, child_id, "wasm-exec: suspending");
+                let _ = server
+                    .storage
+                    .transact({
+                        let task_id = task_id.clone();
+                        move |db| db.task_suspend(&task_id, acquired_version, &[&child_id])
+                    })
+                    .await;
             }
-        }
+            Some(ExecOutcome::Permanent(msg)) => {
+                tracing::warn!(
+                    task_id,
+                    msg,
+                    "wasm-exec: permanent error, rejecting promise"
+                );
+                reject_promise(&server.storage, &task_id, acquired_version, &msg).await;
+            }
+            Some(ExecOutcome::Transient(msg)) => {
+                tracing::warn!(task_id, msg, "wasm-exec: transient error, releasing task");
+                release_task(&server.storage, &task_id, acquired_version, lease_timeout).await;
+            }
+            None => {
+                tracing::error!(
+                    task_id,
+                    "wasm-exec: trap with no recorded outcome, rejecting promise"
+                );
+                reject_promise(
+                    &server.storage,
+                    &task_id,
+                    acquired_version,
+                    "wasm trap: no cause recorded",
+                )
+                .await;
+            }
+        },
     }
 
     Ok(())
@@ -396,7 +487,7 @@ fn is_not_found_error(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
-            .map_or(false, |io| io.kind() == std::io::ErrorKind::NotFound)
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
     })
 }
 
@@ -442,7 +533,7 @@ fn build_linker(engine: &Engine) -> anyhow::Result<Linker<WasmExecState>> {
          _file_ptr: i32,
          _line: i32,
          _col: i32|
-         -> anyhow::Result<()> {
+         -> wasmtime::Result<()> {
             let msg = caller
                 .get_export("memory")
                 .and_then(|e| e.into_memory())
@@ -455,7 +546,7 @@ fn build_linker(engine: &Engine) -> anyhow::Result<Linker<WasmExecState>> {
                 caller.data_mut().outcome =
                     Some(ExecOutcome::Permanent(format!("guest abort: {msg}")));
             }
-            Err(anyhow!("wasm abort"))
+            Err(wasmtime::Error::msg("wasm abort"))
         },
     )?;
 
@@ -479,7 +570,7 @@ fn build_linker(engine: &Engine) -> anyhow::Result<Linker<WasmExecState>> {
                         caller.data_mut().outcome = Some(ExecOutcome::Permanent(
                             "create_promise: no memory export".into(),
                         ));
-                        return Err(anyhow!("no memory"));
+                        return wasmtime::Result::<i32>::Err(wasmtime::Error::msg("no memory"));
                     }
                 };
 
@@ -526,21 +617,21 @@ fn build_linker(engine: &Engine) -> anyhow::Result<Linker<WasmExecState>> {
                         caller.data_mut().outcome = Some(ExecOutcome::Transient(format!(
                             "create_promise: storage error: {e}"
                         )));
-                        Err(anyhow!("{e}"))
+                        Err(wasmtime::Error::msg(format!("{e}")))
                     }
                     Ok(r) if !r.fence_ok => {
                         // fence_ok=false means the task version moved — stale invocation.
                         caller.data_mut().outcome = Some(ExecOutcome::Transient(
                             "create_promise: fence_ok=false (stale invocation)".into(),
                         ));
-                        Err(anyhow!("fence_ok=false"))
+                        Err(wasmtime::Error::msg("fence_ok=false"))
                     }
                     Ok(r) => match r.promise {
                         None => {
                             caller.data_mut().outcome = Some(ExecOutcome::Permanent(
                                 "create_promise: no promise in fence result".into(),
                             ));
-                            Err(anyhow!("no promise in fence result"))
+                            Err(wasmtime::Error::msg("no promise in fence result"))
                         }
                         Some(p) if p.state != PromiseState::Pending => {
                             let val = p.value.data.unwrap_or_default();
@@ -549,22 +640,28 @@ fn build_linker(engine: &Engine) -> anyhow::Result<Linker<WasmExecState>> {
                                 "value": val,
                             }))
                             .unwrap_or_else(|_| r#"{"kind":"success","value":""}"#.to_string());
-                            write_as_string_in_caller(&mut caller, &response).await.map_err(|e| {
-                                caller.data_mut().outcome = Some(ExecOutcome::Permanent(format!(
-                                    "create_promise: failed to write response: {e}"
-                                )));
-                                e
-                            })
-                        }
-                        Some(_) => {
-                            write_as_string_in_caller(&mut caller, r#"{"kind":"success"}"#)
-                                .await
-                                .map_err(|e| {
+                            match write_as_string_in_caller(&mut caller, &response).await {
+                                Ok(p) => Ok(p),
+                                Err(e) => {
                                     caller.data_mut().outcome = Some(ExecOutcome::Permanent(
                                         format!("create_promise: failed to write response: {e}"),
                                     ));
-                                    e
-                                })
+                                    Err(wasmtime::Error::from_anyhow(e))
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            match write_as_string_in_caller(&mut caller, r#"{"kind":"success"}"#)
+                                .await
+                            {
+                                Ok(p) => Ok(p),
+                                Err(e) => {
+                                    caller.data_mut().outcome = Some(ExecOutcome::Permanent(
+                                        format!("create_promise: failed to write response: {e}"),
+                                    ));
+                                    Err(wasmtime::Error::from_anyhow(e))
+                                }
+                            }
                         }
                     },
                 }
@@ -587,7 +684,7 @@ fn build_linker(engine: &Engine) -> anyhow::Result<Linker<WasmExecState>> {
                         caller.data_mut().outcome = Some(ExecOutcome::Permanent(
                             "settle_promise: no memory export".into(),
                         ));
-                        return Err(anyhow!("no memory"));
+                        return wasmtime::Result::<()>::Err(wasmtime::Error::msg("no memory"));
                     }
                 };
 
@@ -617,7 +714,7 @@ fn build_linker(engine: &Engine) -> anyhow::Result<Linker<WasmExecState>> {
                         caller.data_mut().outcome = Some(ExecOutcome::Transient(format!(
                             "settle_promise: storage error: {e}"
                         )));
-                        anyhow!("{e}")
+                        wasmtime::Error::msg(format!("{e}"))
                     })
             })
         },
@@ -682,7 +779,7 @@ fn read_as_string(
     if byte_len == 0 {
         return Ok(String::new());
     }
-    if byte_len % 2 != 0 {
+    if !byte_len.is_multiple_of(2) {
         return Err(anyhow!("AS string byte_len is odd: {byte_len}"));
     }
 
@@ -710,11 +807,11 @@ async fn write_as_string(
 
     let new_fn: TypedFunc<(i32, i32), i32> = instance
         .get_typed_func::<(i32, i32), i32>(&mut *store, "__new")
-        .context("__new not exported — compile module with --exportRuntime")?;
+        .map_err(|e| anyhow!("__new not exported — compile module with --exportRuntime: {e}"))?;
     let ptr = new_fn
         .call_async(&mut *store, (byte_len, 1))
         .await
-        .context("__new call")?;
+        .map_err(|e| anyhow!("__new call: {e}"))?;
 
     if let Ok(pin_fn) = instance.get_typed_func::<i32, i32>(&mut *store, "__pin") {
         let _ = pin_fn.call_async(&mut *store, ptr).await;
@@ -745,11 +842,11 @@ async fn write_as_string_in_caller(
         .ok_or_else(|| anyhow!("__new not exported"))?;
     let new_typed = new_fn
         .typed::<(i32, i32), i32>(&mut *caller)
-        .context("__new type mismatch")?;
+        .map_err(|e| anyhow!("__new type mismatch: {e}"))?;
     let ptr = new_typed
         .call_async(&mut *caller, (byte_len, 1))
         .await
-        .context("__new call")?;
+        .map_err(|e| anyhow!("__new call: {e}"))?;
 
     if let Some(Extern::Func(pin_fn)) = caller.get_export("__pin") {
         if let Ok(pin_typed) = pin_fn.typed::<i32, i32>(&mut *caller) {

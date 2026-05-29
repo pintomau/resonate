@@ -1,0 +1,22 @@
+[package]
+name = "concurrency-tests-guest"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone WASM guest — empty [workspace] table per Phase 2 errata #13.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.57.0", default-features = false, features = [
+    "macros",
+    "realloc",
+    "async-spawn",
+    "inter-task-wakeup",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true

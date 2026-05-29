@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use axum::{
@@ -14,10 +14,9 @@ use axum::{
 use serde_json::Value;
 
 use crate::auth;
-use crate::config::Config;
 use crate::metrics;
 use crate::persistence::{
-    PromiseCreateParams, PromiseSettleParams, ScheduleCreateParams, Storage, StorageError,
+    PromiseCreateParams, PromiseSettleParams, ScheduleCreateParams, StorageError,
     TaskAcquireParams, TaskCreateParams, TaskFenceCreateParams, TaskFenceSettleParams,
     TaskFulfillParams,
 };
@@ -37,24 +36,8 @@ use crate::types::{
 use crate::util;
 use validator::Validate;
 
-/// The running server — owns configuration, storage, and auth.
-pub struct Server {
-    pub config: Config,
-    pub storage: Arc<Storage>,
-    pub auth: Option<auth::AuthConfig>,
-    pub debug_mode: AtomicBool,
-}
-
-impl Server {
-    pub fn new(config: Config, auth: Option<auth::AuthConfig>, storage: Storage) -> Self {
-        Self {
-            config,
-            storage: Arc::new(storage),
-            auth,
-            debug_mode: AtomicBool::new(false),
-        }
-    }
-}
+// Re-export Server from core for backward compatibility.
+pub use crate::core::Server;
 
 // === Shared application state ===
 

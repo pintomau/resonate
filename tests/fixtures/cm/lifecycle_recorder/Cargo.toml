@@ -1,0 +1,24 @@
+[package]
+name = "lifecycle-recorder-guest"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone WASM guest — not a member of the resonate-cm workspace.
+# Built via tests/fixtures/build-lifecycle-recorder.sh which targets
+# wasm32-wasip2. Empty [workspace] table per Phase 2 errata #13.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.57.0", default-features = false, features = [
+    "macros",
+    "realloc",
+    "async-spawn",
+    "inter-task-wakeup",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true

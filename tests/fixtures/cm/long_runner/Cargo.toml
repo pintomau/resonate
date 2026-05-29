@@ -1,0 +1,33 @@
+[package]
+name = "long-runner-guest"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone WASM guest — not a member of the resonate-cm workspace.
+# Built via tests/fixtures/build-long-runner.sh which targets wasm32-wasip2.
+# The empty [workspace] table tells cargo to treat this as its own workspace
+# root, so the IDE's `cargo metadata` invocation against this manifest
+# doesn't fail with "package believes it's in a workspace when it's not".
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Same wit-bindgen pin used by trivial.wasm (matches wasmtime rev fd79477803).
+wit-bindgen = { version = "0.57.0", default-features = false, features = [
+    "macros",
+    "realloc",
+    "async-spawn",
+    "inter-task-wakeup",
+] }
+
+[profile.release]
+# opt-level = 1 (minimal optimization) prevents LLVM from constant-folding the
+# busy loop in `step` while still producing a smaller binary than debug builds.
+# Higher optimization levels (s, 2, 3) cause LLVM's scalar evolution pass to
+# analytically compute the loop result and replace it with a constant, making
+# the step function complete in ~0ms regardless of BUSY_ITERS.
+# opt-level = 0 disables optimization entirely, ensuring the loop is emitted.
+opt-level = 0
+lto = false
